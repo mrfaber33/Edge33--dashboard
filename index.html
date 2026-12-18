@@ -3979,5 +3979,205 @@ $("calTodayBtn").addEventListener("click",()=>{const now=new Date();calState.yea
 refreshAll();
 loadAutoCalculatorSettings();
 </script>
+
+<!-- ════════════════════════════════════════════════════════════
+     ★ SYNC BITÁCORA Q33 (Google Sheets → EDGE33) — módulo aditivo
+     No modifica estilos, botones, navegación ni llaves existentes.
+     Llave nueva: edge33_sheet_sync_v1
+════════════════════════════════════════════════════════════ -->
+<style>
+  .q33sync-status{font-family:var(--mono, monospace);font-size:11px;color:var(--text-3, #888);margin-top:8px;padding:0 4px;}
+  .q33sync-status b{color:var(--gold, #D4AF37);font-weight:600;}
+  .q33sync-link{background:none;border:none;padding:0;margin-left:8px;font:inherit;color:var(--text-3, #888);text-decoration:underline;cursor:pointer;}
+</style>
+<script>
+(function(){
+  const SYNC_KEY = "edge33_sheet_sync_v1";
+  const SYNC_TAG = "Bitácora Q33";
+  const ASSET_MAP = { "ORO":"MGC", "GOLD":"MGC", "NASDAQ":"MNQ", "NQ":"MNQ", "DOW":"MYM", "US30":"MYM" };
+  // Valores por punto de micro futuros (USD por punto, 1 contrato). Se agregan sin tocar los existentes.
+  const EXTRA_PV = { "MGC":10, "GC":100, "MNQ":2, "NQ1":20, "MYM":0.5, "YM":5, "MES":5, "ES":50 };
+  Object.keys(EXTRA_PV).forEach(k => { if (POINT_VALUE[k] === undefined) POINT_VALUE[k] = EXTRA_PV[k]; });
+
+  function loadCfg(){ try { return JSON.parse(localStorage.getItem(SYNC_KEY) || "{}"); } catch(e){ return {}; } }
+  function saveCfg(c){ localStorage.setItem(SYNC_KEY, JSON.stringify(c)); }
+
+  // Acepta el link "Publicar en la web" (CSV o página) o un link normal de la hoja.
+  function toCsvUrl(raw){
+    const u = String(raw || "").trim();
+    if (!u) return "";
+    if (/\/pub\?|\/pubhtml/.test(u)) {
+      let out = u.replace("/pubhtml", "/pub");
+      out = out.replace(/([?&])output=[^&]*/,"$1output=csv");
+      if (!/output=csv/.test(out)) out += (out.includes("?") ? "&" : "?") + "output=csv";
+      return out;
+    }
+    const m = u.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+    if (m) {
+      const gid = (u.match(/[#&?]gid=(\d+)/) || [])[1];
+      return `https://docs.google.com/spreadsheets/d/${m[1]}/gviz/tq?tqx=out:csv` + (gid ? `&gid=${gid}` : "&sheet=EDGE33");
+    }
+    return u;
+  }
+
+  function parseCSV(text){
+    const rows = []; let row = [], cell = "", q = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (q) {
+        if (ch === '"') { if (text[i+1] === '"') { cell += '"'; i++; } else q = false; }
+        else cell += ch;
+      } else if (ch === '"') q = true;
+      else if (ch === ",") { row.push(cell); cell = ""; }
+      else if (ch === "\n" || ch === "\r") {
+        if (ch === "\r" && text[i+1] === "\n") i++;
+        row.push(cell); rows.push(row); row = []; cell = "";
+      } else cell += ch;
+    }
+    if (cell !== "" || row.length) { row.push(cell); rows.push(row); }
+    return rows.filter(r => r.some(c => String(c).trim() !== ""));
+  }
+
+  const norm = s => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
+  const toNum = s => { const n = parseFloat(String(s || "").replace(/[^0-9.\-]/g, "")); return isFinite(n) ? n : NaN; };
+
+  function rowsToTrades(rows){
+    const head = rows[0].map(norm);
+    const col = (...names) => head.findIndex(h => names.some(n => h.startsWith(n)));
+    const ix = {
+      fecha: col("fecha"), hA: col("hora apertura"), hC: col("hora cierre"),
+      sistema: col("sistema"), activo: col("activo"), dir: col("direccion"),
+      entry: col("precio de entrada","entrada"), stop: col("stop loss"),
+      tipo: col("tipo de stop"), noticia: col("noticia"),
+      resultado: col("resultado") , r: col("resultado en r")
+    };
+    // "resultado" también coincide con "resultado en r": tomar la columna exacta
+    ix.resultado = head.findIndex(h => h === "resultado");
+    if (ix.fecha < 0 || ix.entry < 0 || ix.r < 0) throw new Error("La hoja no tiene las columnas Fecha, Precio de entrada y Resultado en R.");
+
+    const trades = [], skipped = [];
+    rows.slice(1).forEach(r => {
+      const get = k => ix[k] >= 0 ? String(r[ix[k]] ?? "").trim() : "";
+      const fecha = get("fecha"); if (!fecha) return;
+      const entry = toNum(get("entry")), stop = toNum(get("stop")), R = toNum(get("r"));
+      const sistema = get("sistema"), activoRaw = get("activo");
+      const direction = /venta|short|sell/i.test(get("dir")) ? "Short" : "Long";
+      if (!isFinite(entry) || !isFinite(stop) || !isFinite(R) || entry === stop) {
+        skipped.push(`${fecha} ${sistema} ${activoRaw}`.trim()); return;
+      }
+      const risk = Math.abs(entry - stop);
+      const exit = direction === "Long" ? entry + R * risk : entry - R * risk;
+      const asset = ASSET_MAP[activoRaw.toUpperCase()] || activoRaw.toUpperCase();
+      const dec = Math.max((String(get("entry")).split(".")[1] || "").length, 2);
+      const notes = [
+        get("resultado") || "—",
+        (get("hA") || get("hC")) ? `${get("hA")}–${get("hC")} NY` : "",
+        get("tipo") ? `Stop ${get("tipo").toLowerCase()}` : "",
+        get("noticia") ? `Noticia: ${get("noticia")}` : "",
+        `[${SYNC_TAG}]`
+      ].filter(Boolean).join(" · ");
+      trades.push({
+        date: fecha, asset, direction,
+        entry, exit: +exit.toFixed(dec + 2), stop, target: 0,
+        size: 1, commission: 0, swap: 0,
+        strategy: sistema, notes,
+        sheetId: ["q33s", fecha, get("hA"), sistema, activoRaw, direction].join("|"),
+        sheetTime: get("hA")
+      });
+    });
+    trades.sort((a,b) => (a.date + a.sheetTime).localeCompare(b.date + b.sheetTime));
+    return { trades, skipped };
+  }
+
+  function getSyncAccount(){
+    let acc = accounts.find(a => a.sheetSync === true) || accounts.find(a => a.name === SYNC_TAG);
+    if (!acc) {
+      acc = createDefaultAccount(SYNC_TAG, "Challenge", 50000);
+      acc.broker = "Google Sheets";
+      acc.sheetSync = true;
+      accounts.push(acc);
+      saveAccounts(accounts);
+    } else if (!acc.sheetSync) {
+      acc.sheetSync = true; saveAccounts(accounts);
+    }
+    return acc;
+  }
+
+  function setStatus(html){ const el = document.getElementById("q33syncStatus"); if (el) el.innerHTML = html; }
+
+  async function syncSheet(opts = {}){
+    const cfg = loadCfg();
+    let url = cfg.url;
+    if (!url || opts.ask) {
+      const pasted = prompt("Pega el link de tu bitácora (Archivo › Compartir › Publicar en la web › pestaña EDGE33 › CSV):", cfg.rawUrl || "");
+      if (!pasted) return;
+      cfg.rawUrl = pasted.trim(); cfg.url = toCsvUrl(pasted); url = cfg.url; saveCfg(cfg);
+    }
+    const btn = document.getElementById("q33SyncBtn");
+    if (btn) { btn.disabled = true; btn.dataset.label = btn.dataset.label || btn.textContent; btn.textContent = "⏳ Sincronizando..."; }
+    try {
+      const res = await fetch(url + (url.includes("?") ? "&" : "?") + "_=" + Date.now(), { cache: "no-store" });
+      if (!res.ok) throw new Error(`La hoja respondió ${res.status}. Revisa que la pestaña esté publicada.`);
+      const text = await res.text();
+      if (/^\s*<(!doctype|html)/i.test(text)) throw new Error("El link no devuelve CSV. Publica la pestaña EDGE33 en formato CSV.");
+      const { trades, skipped } = rowsToTrades(parseCSV(text));
+
+      const acc = getSyncAccount();
+      const idx = accounts.findIndex(a => a.id === acc.id);
+      const manual = (accounts[idx].trades || []).filter(t => !t.sheetId);
+      const before = new Set((accounts[idx].trades || []).filter(t => t.sheetId).map(t => t.sheetId));
+      const nuevas = trades.filter(t => !before.has(t.sheetId)).length;
+      accounts[idx] = { ...accounts[idx], trades: [...manual, ...trades], updatedAt: new Date().toISOString() };
+      saveAccounts(accounts);
+
+      cfg.lastSync = new Date().toISOString(); cfg.lastCount = trades.length; cfg.lastSkipped = skipped; saveCfg(cfg);
+      if (activeAccountId !== acc.id) switchAccount(acc.id); else refreshAll();
+      renderSyncStatus();
+      if (!opts.silent || nuevas > 0) {
+        showAlert("success", "✅ Bitácora sincronizada",
+          `${trades.length} operaciones en "${SYNC_TAG}"${nuevas ? ` (${nuevas} nuevas)` : ""}.` +
+          (skipped.length ? ` ${skipped.length} sin stop o sin R quedaron fuera.` : ""));
+      }
+    } catch (err) {
+      setStatus(`<b>⚠️</b> ${err.message || "No pude leer la hoja."}`);
+      if (!opts.silent) showAlert("warning", "⚠️ No se pudo sincronizar", err.message || "No pude leer la hoja. Revisa el link.");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = btn.dataset.label; }
+    }
+  }
+
+  function renderSyncStatus(){
+    const cfg = loadCfg();
+    if (!cfg.url) { setStatus("Bitácora Q33: sin conectar. Toca <b>🔄 Sincronizar bitácora</b> y pega el link."); return; }
+    const t = cfg.lastSync ? new Date(cfg.lastSync).toLocaleString("es-CO", { dateStyle: "short", timeStyle: "short" }) : "nunca";
+    const sk = (cfg.lastSkipped || []).length;
+    setStatus(`Bitácora Q33 conectada · <b>${cfg.lastCount ?? 0}</b> operaciones · última sincronización ${t}` +
+      (sk ? ` · ${sk} sin stop o R: ${cfg.lastSkipped.join(", ")}` : "") +
+      `<button class="q33sync-link" id="q33syncChange">cambiar link</button>`);
+    const ch = document.getElementById("q33syncChange");
+    if (ch) ch.onclick = () => syncSheet({ ask: true });
+  }
+
+  // Botón nuevo junto a "Importar MT5" (no se modifica ningún botón existente)
+  const anchor = document.getElementById("mt5ImportBtn");
+  if (anchor) {
+    const btn = document.createElement("button");
+    btn.id = "q33SyncBtn"; btn.className = "btn-mt5"; btn.type = "button";
+    btn.textContent = "🔄 Sincronizar bitácora";
+    btn.title = "Trae las operaciones de tu Bitácora Q33 (Google Sheets)";
+    btn.addEventListener("click", () => syncSheet());
+    anchor.insertAdjacentElement("afterend", btn);
+    const actions = anchor.closest(".actions");
+    const status = document.createElement("div");
+    status.id = "q33syncStatus"; status.className = "q33sync-status";
+    const fn = actions && actions.parentNode.querySelector(".footer-note");
+    if (fn) { fn.insertAdjacentElement("beforebegin", status); const cs = getComputedStyle(fn); status.style.padding = `0 ${cs.paddingRight} 0 ${cs.paddingLeft}`; status.style.marginTop = "10px"; }
+    else if (actions) actions.insertAdjacentElement("afterend", status);
+  }
+  renderSyncStatus();
+  if (loadCfg().url) syncSheet({ silent: true });   // se actualiza solo al abrir la página
+  window.syncBitacoraQ33 = syncSheet;
+})();
+</script>
 </body>
 </html>
